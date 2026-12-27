@@ -76,6 +76,14 @@ All data lives in a single SQLite database (`data/finance.db` by default).
 
 Stats and views read these columns directly. Run `recalculate` to refresh after any manual changes.
 
+### Excluding recurring transactions
+
+Use `--exclude-recurring` with `stats-summary`, `stats-compare`, `stats-top`, `stats-category`, `stats-trend`, or `stats-cashflow` to omit transactions linked to recurring payments from totals and counts. This includes both income and expenses. Recurring salary deposits still determine salary period boundaries.
+
+```bash
+financial-categorizer stats-compare --month 2026-04 --exclude-recurring
+```
+
 ## Pending Transactions (Reservations)
 
 Card reservations (`Reserverat` rows) are temporary holds the bank places before a merchant settles the final charge. The intent behind the pending lifecycle is simple: **every reservation goes somewhere** — it settles (at the same amount, as a re-authorized group, or at a different final amount) or it was cancelled. A reservation should never linger silently in the database as a second copy of a purchase that already settled.

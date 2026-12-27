@@ -19,6 +19,17 @@ class Stats:
         """Create or replace SQL views."""
         cur = self.db.get_cursor()
 
+        # Keep dashboard views unfiltered. Reports that exclude recurring
+        # payments reuse the same SELECT with a filtered transaction source,
+        # leaving the full transaction history available to v_salary_periods.
+        self._nonrecurring = {
+            "transactions": "(SELECT * FROM transactions WHERE recurring_id IS NULL)"
+        }
+
+        def create_report(name, source, query):
+            cur.execute(f"CREATE VIEW {name} AS " + query.format(source=source))
+            self._nonrecurring[name] = "(" + query.format(source=self._nonrecurring[source]) + ")"
+
         cur.execute("DROP VIEW IF EXISTS v_effective_transactions")
         cur.execute("DROP VIEW IF EXISTS v_monthly_summary")
         cur.execute("DROP VIEW IF EXISTS v_category_monthly")
@@ -32,8 +43,7 @@ class Stats:
         cur.execute("DROP VIEW IF EXISTS v_breakout_categories")
         cur.execute("DROP VIEW IF EXISTS v_uncategorized_groups")
 
-        cur.execute("""
-            CREATE VIEW v_effective_transactions AS
+        create_report("v_effective_transactions", "transactions", """
             SELECT t.id, t.date, t.description, t.amount, t.adjusted_amount,
                    t.account_id, t.category_id, t.status, t.comment,
                    a.name AS account_name, a.type AS account_type,
@@ -43,14 +53,13 @@ class Stats:
                    (t.adjusted_amount / a.ownership_ratio) AS unsplit_amount,
                    t.amount AS raw_amount,
                    (t.amount * a.ownership_ratio) AS raw_split_amount
-            FROM transactions t
+            FROM {source} t
             JOIN accounts a ON a.id = t.account_id
             LEFT JOIN categories c ON c.id = t.category_id
             WHERE t.adjusted_amount IS NOT NULL AND a.type = 'tracked'
         """)
 
-        cur.execute("""
-            CREATE VIEW v_monthly_summary AS
+        create_report("v_monthly_summary", "v_effective_transactions", """
             SELECT strftime('%Y-%m', date) AS month,
                    ROUND(SUM(CASE WHEN adjusted_amount > 0 AND category_type != 'transfer' THEN adjusted_amount ELSE 0 END), 2) AS total_income,
                    ROUND(SUM(CASE WHEN adjusted_amount < 0 AND category_type != 'transfer' THEN adjusted_amount ELSE 0 END), 2) AS total_expenses,
@@ -64,13 +73,12 @@ class Stats:
                    ROUND(SUM(CASE WHEN raw_split_amount > 0 AND category_type != 'transfer' THEN raw_split_amount ELSE 0 END), 2) AS total_income_raw_split,
                    ROUND(SUM(CASE WHEN raw_split_amount < 0 AND category_type != 'transfer' THEN raw_split_amount ELSE 0 END), 2) AS total_expenses_raw_split,
                    ROUND(SUM(CASE WHEN category_type != 'transfer' THEN raw_split_amount ELSE 0 END), 2) AS net_raw_split
-            FROM v_effective_transactions
+            FROM {source}
             GROUP BY strftime('%Y-%m', date)
             ORDER BY month
         """)
 
-        cur.execute("""
-            CREATE VIEW v_category_monthly AS
+        create_report("v_category_monthly", "transactions", """
             SELECT COALESCE(c.name, 'Uncategorized') AS category_name,
                    t.category_id,
                    COALESCE(c.category_type, 'expense') AS category_type,
@@ -80,7 +88,7 @@ class Stats:
                    ROUND(SUM(t.amount), 2) AS total_gross,
                    ROUND(SUM(t.amount * a.ownership_ratio), 2) AS total_raw_split,
                    COUNT(*) AS count
-            FROM transactions t
+            FROM {source} t
             JOIN accounts a ON a.id = t.account_id
             LEFT JOIN categories c ON c.id = t.category_id
             WHERE t.adjusted_amount IS NOT NULL AND a.type = 'tracked'
@@ -227,8 +235,7 @@ class Stats:
         """)
 
 
-        cur.execute("""
-            CREATE VIEW v_salary_period_summary AS
+        create_report("v_salary_period_summary", "transactions", """
             WITH txn_with_period AS (
                 SELECT
                     t.adjusted_amount,
@@ -237,7 +244,7 @@ class Stats:
                     (t.amount * a.ownership_ratio) AS raw_split_amount,
                     COALESCE(c.category_type, 'expense') AS category_type,
                     p.period
-                FROM transactions t
+                FROM {source} t
                 JOIN v_salary_periods p ON t.id = p.transaction_id
                 JOIN accounts a ON a.id = t.account_id
                 LEFT JOIN categories c ON c.id = t.category_id
@@ -264,8 +271,7 @@ class Stats:
             ORDER BY period
         """)
 
-        cur.execute("""
-            CREATE VIEW v_category_salary_period AS
+        create_report("v_category_salary_period", "transactions", """
             SELECT COALESCE(c.name, 'Uncategorized') AS category_name,
                    t.category_id,
                    COALESCE(c.category_type, 'expense') AS category_type,
@@ -275,7 +281,7 @@ class Stats:
                    ROUND(SUM(t.amount), 2) AS total_gross,
                    ROUND(SUM(t.amount * a.ownership_ratio), 2) AS total_raw_split,
                    COUNT(*) AS count
-            FROM transactions t
+            FROM {source} t
             JOIN v_salary_periods p ON t.id = p.transaction_id
             JOIN accounts a ON a.id = t.account_id
             LEFT JOIN categories c ON c.id = t.category_id
@@ -385,8 +391,12 @@ class Stats:
 
         self.db.commit()
 
+    def _report_source(self, name: str, exclude_recurring: bool) -> str:
+        return self._nonrecurring[name] if exclude_recurring else name
+
     def monthly_summary(self, month: str = None, period_type: str = "calendar",
-                        unsplit: bool = False, gross: bool = False, raw_split: bool = False) -> list[dict]:
+                        unsplit: bool = False, gross: bool = False, raw_split: bool = False,
+                        exclude_recurring: bool = False) -> list[dict]:
         """Get monthly income/expenses/net.
 
         Args:
@@ -395,11 +405,13 @@ class Stats:
             unsplit: If True, returns unsplit (household net) values.
             gross: If True, returns gross (household raw) values.
             raw_split: If True, returns raw-split (ownership split, no reimbursement adjustments) values.
+            exclude_recurring: Skip transactions linked to recurring payments.
 
         Returns list of dicts with month, total_income, total_expenses, net.
         """
         cur = self.db.get_cursor()
         view = "v_salary_period_summary" if period_type == "salary" else "v_monthly_summary"
+        view = self._report_source(view, exclude_recurring)
         col = "period" if period_type == "salary" else "month"
         suffix = ""
         if gross:
@@ -426,7 +438,8 @@ class Stats:
         ]
 
     def cash_flow_summary(self, month: str = None, period_type: str = "default",
-                          unsplit: bool = False, gross: bool = False, raw_split: bool = False) -> list[dict]:
+                          unsplit: bool = False, gross: bool = False, raw_split: bool = False,
+                          exclude_recurring: bool = False) -> list[dict]:
         """Get monthly cash flow summary (Operating, Transfers, Net).
 
         Args:
@@ -435,6 +448,7 @@ class Stats:
             unsplit: If True, returns unsplit (household net) values.
             gross: If True, returns gross (household raw) values.
             raw_split: If True, returns raw-split (ownership split, no reimbursement adjustments) values.
+            exclude_recurring: Skip transactions linked to recurring payments.
 
         Returns:
             list of dicts with:
@@ -480,7 +494,7 @@ class Stats:
                     COALESCE(c.category_type, 'expense') AS category_type,
                     c.associated_account_id,
                     {period_expr} AS period
-                FROM transactions t
+                FROM {self._report_source("transactions", exclude_recurring)} t
                 JOIN accounts a ON t.account_id = a.id
                 LEFT JOIN categories c ON c.id = t.category_id
                 {join_periods}
@@ -544,7 +558,8 @@ class Stats:
     def category_total(self, category_id: int, month: str = None,
                        date_from: date = None, date_to: date = None,
                        period_type: str = "calendar",
-                       unsplit: bool = False, gross: bool = False, raw_split: bool = False) -> dict:
+                       unsplit: bool = False, gross: bool = False, raw_split: bool = False,
+                       exclude_recurring: bool = False) -> dict:
         """Get total for a category including all children.
 
         Args:
@@ -554,6 +569,7 @@ class Stats:
             period_type: 'calendar' or 'salary'.
             unsplit: If True, returns unsplit total.
             gross: If True, returns gross total.
+            exclude_recurring: Skip transactions linked to recurring payments.
 
         Returns dict with category_id, total, count.
         """
@@ -570,7 +586,7 @@ class Stats:
         conditions = [f"t.category_id IN ({placeholders})"]
         params = list(ids)
 
-        from_clause = "v_effective_transactions t"
+        from_clause = self._report_source("v_effective_transactions", exclude_recurring) + " t"
         if period_type == "salary" and month:
             from_clause += " JOIN v_salary_periods p ON t.id = p.transaction_id"
             conditions.append("p.period = ?")
@@ -611,7 +627,8 @@ class Stats:
 
     def top_spending(self, month: str = None, limit: int = 10,
                      period_type: str = "calendar",
-                     unsplit: bool = False, gross: bool = False, raw_split: bool = False) -> list[dict]:
+                     unsplit: bool = False, gross: bool = False, raw_split: bool = False,
+                     exclude_recurring: bool = False) -> list[dict]:
         """Top spending categories.
 
         Args:
@@ -620,12 +637,14 @@ class Stats:
             period_type: 'calendar' or 'salary'.
             unsplit: If True, returns unsplit totals.
             gross: If True, returns gross totals.
+            exclude_recurring: Skip transactions linked to recurring payments.
 
         Returns list of dicts sorted by total spending (most negative first).
         """
         cur = self.db.get_cursor()
         params = []
         view = "v_category_salary_period" if period_type == "salary" else "v_category_monthly"
+        view = self._report_source(view, exclude_recurring)
         col = "month"
         total_col = "total"
         if gross:
@@ -655,7 +674,8 @@ class Stats:
 
     def trend(self, category_id: int, date_from: date = None,
               date_to: date = None, period_type: str = "calendar",
-              unsplit: bool = False, gross: bool = False, raw_split: bool = False) -> list[dict]:
+              unsplit: bool = False, gross: bool = False, raw_split: bool = False,
+              exclude_recurring: bool = False) -> list[dict]:
         """Monthly breakdown for a category (including children).
 
         Returns list of dicts with month, total, count.
@@ -673,6 +693,7 @@ class Stats:
         params = list(ids)
 
         view = "v_category_salary_period" if period_type == "salary" else "v_category_monthly"
+        view = self._report_source(view, exclude_recurring)
         col = "month"
 
         if date_from:
@@ -704,7 +725,8 @@ class Stats:
         ]
 
     def compare(self, period: str = None, period_type: str = "calendar",
-                unsplit: bool = False, gross: bool = False, raw_split: bool = False) -> list[dict]:
+                unsplit: bool = False, gross: bool = False, raw_split: bool = False,
+                exclude_recurring: bool = False) -> list[dict]:
         """Month-over-month comparison.
 
         Args:
@@ -714,18 +736,16 @@ class Stats:
             unsplit: If True, returns unsplit comparison.
             gross: If True, returns gross comparison.
             raw_split: If True, returns raw-split (ownership split, no reimbursement adjustments) comparison.
+            exclude_recurring: Skip transactions linked to recurring payments.
 
         Returns list of dicts with period, total_income, total_expenses, net,
                 prev_ prefixed fields, and delta fields.
         """
         cur = self.db.get_cursor()
 
-        if period_type == "salary":
-            # Salary period: 25th of previous month to 24th of current month
-            # Period '2026-03' means Feb 25 - Mar 24
-            rows = self._salary_period_summary(cur, unsplit=unsplit, gross=gross, raw_split=raw_split)
-        else:
-            rows = self._calendar_month_summary(cur, unsplit=unsplit, gross=gross, raw_split=raw_split)
+        summary = self._salary_period_summary if period_type == "salary" else self._calendar_month_summary
+        rows = summary(cur, unsplit=unsplit, gross=gross, raw_split=raw_split,
+                       exclude_recurring=exclude_recurring)
 
         if len(rows) < 2 and period is None:
             # Not enough data for comparison, just return what we have
@@ -767,7 +787,9 @@ class Stats:
 
         return result
 
-    def _calendar_month_summary(self, cur, unsplit: bool = False, gross: bool = False, raw_split: bool = False) -> list[dict]:
+    def _calendar_month_summary(self, cur, unsplit: bool = False, gross: bool = False, raw_split: bool = False,
+                                exclude_recurring: bool = False) -> list[dict]:
+        view = self._report_source("v_monthly_summary", exclude_recurring)
         suffix = ""
         if gross:
             suffix = "_gross"
@@ -777,7 +799,7 @@ class Stats:
             suffix = "_raw_split"
         cur.execute(
             f"SELECT month, total_income{suffix}, total_expenses{suffix}, net{suffix} "
-            f"FROM v_monthly_summary ORDER BY month"
+            f"FROM {view} ORDER BY month"
         )
         return [
             {"period": r[0], "total_income": r[1] or 0.0,
@@ -785,10 +807,12 @@ class Stats:
             for r in cur.fetchall()
         ]
 
-    def _salary_period_summary(self, cur, unsplit: bool = False, gross: bool = False, raw_split: bool = False) -> list[dict]:
+    def _salary_period_summary(self, cur, unsplit: bool = False, gross: bool = False, raw_split: bool = False,
+                               exclude_recurring: bool = False) -> list[dict]:
         """Aggregate by salary period (25th to 24th of next month).
         Period label is the month of the 24th, e.g. '2026-03' = Feb 25 - Mar 24.
         """
+        view = self._report_source("v_salary_period_summary", exclude_recurring)
         suffix = ""
         if gross:
             suffix = "_gross"
@@ -798,7 +822,7 @@ class Stats:
             suffix = "_raw_split"
         cur.execute(
             f"SELECT period, total_income{suffix}, total_expenses{suffix}, net{suffix} "
-            f"FROM v_salary_period_summary ORDER BY period"
+            f"FROM {view} ORDER BY period"
         )
         return [
             {"period": r[0], "total_income": r[1] or 0.0,

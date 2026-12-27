@@ -881,7 +881,8 @@ def cmd_stats_summary(args):
         stats = Stats(db)
         rows = stats.monthly_summary(month=args.month, period_type=pt,
                                      unsplit=args.unsplit, gross=args.gross,
-                                     raw_split=args.raw_split)
+                                     raw_split=args.raw_split,
+                                     exclude_recurring=args.exclude_recurring)
         if not rows:
             print("No data found.")
             return
@@ -918,6 +919,7 @@ def cmd_stats_category(args):
             date_from=args.from_date, date_to=args.to_date,
             period_type=pt,
             unsplit=args.unsplit, gross=args.gross, raw_split=args.raw_split,
+            exclude_recurring=args.exclude_recurring,
         )
         mode_label = "total"
         if args.gross:
@@ -949,6 +951,7 @@ def cmd_stats_trend(args):
             date_from=args.from_date, date_to=args.to_date,
             period_type=pt,
             unsplit=args.unsplit, gross=args.gross, raw_split=args.raw_split,
+            exclude_recurring=args.exclude_recurring,
         )
         if not rows:
             print("No data found.")
@@ -975,7 +978,8 @@ def cmd_stats_top(args):
         pt = resolve_period_type(db, args.period_type)
         stats = Stats(db)
         rows = stats.top_spending(month=args.month, limit=args.limit, period_type=pt,
-                                  unsplit=args.unsplit, gross=args.gross, raw_split=args.raw_split)
+                                  unsplit=args.unsplit, gross=args.gross, raw_split=args.raw_split,
+                                  exclude_recurring=args.exclude_recurring)
         if not rows:
             print("No spending data found.")
             return
@@ -1416,7 +1420,8 @@ def cmd_stats_compare(args):
         resolved_pt = resolve_period_type(db, args.period_type)
         stats = Stats(db)
         result = stats.compare(period=args.month, period_type=resolved_pt,
-                               unsplit=args.unsplit, gross=args.gross, raw_split=args.raw_split)
+                               unsplit=args.unsplit, gross=args.gross, raw_split=args.raw_split,
+                               exclude_recurring=args.exclude_recurring)
         if not result:
             print("Not enough data for comparison.")
             return
@@ -1517,7 +1522,8 @@ def cmd_stats_cashflow(args):
         pt = resolve_period_type(db, args.period_type)
         stats = Stats(db)
         rows = stats.cash_flow_summary(month=args.month, period_type=pt,
-                                       unsplit=args.unsplit, gross=args.gross, raw_split=args.raw_split)
+                                       unsplit=args.unsplit, gross=args.gross, raw_split=args.raw_split,
+                                       exclude_recurring=args.exclude_recurring)
         if not rows:
             print("No data found.")
             return
@@ -2336,6 +2342,10 @@ def main():
     g_cf.add_argument("--gross", action="store_true", help="Undo split and ignore reimbursements (household raw)")
     g_cf.add_argument("--raw-split", action="store_true", help="Ownership split without reimbursement adjustments (bank-view)")
     p_cf.set_defaults(func=cmd_stats_cashflow)
+
+    for report in (p_stats_summary, p_stats_cat, p_stats_trend, p_stats_top, p_compare, p_cf):
+        report.add_argument("--exclude-recurring", action="store_true",
+                            help="Exclude transactions linked to recurring payments")
 
     # recurring
     p_rec = subparsers.add_parser("recurring", help="List recurring payments configurations")
