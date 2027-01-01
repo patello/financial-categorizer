@@ -103,6 +103,32 @@ class TestExternalTransfer:
         with pytest.raises(ValueError, match="does not take"):
             tm.link_transactions(t1, t2, "external_transfer")
 
+    def test_external_then_internal_link_on_same_transaction(self, db, tm):
+        """A transaction can hold an external link and an internal one at once."""
+        a1 = db.add_account("Checking")
+        a2 = db.add_account("Savings")
+        t1 = _add_txn(db, datetime.date(2026, 1, 1), "Transfer out", -100.0, a1, adjusted_amount=-100.0)
+        t2 = _add_txn(db, datetime.date(2026, 1, 1), "Transfer in", 100.0, a2, adjusted_amount=100.0)
+
+        tm.link_transactions(t1, None, "external_transfer")
+        tm.link_transactions(t1, t2, "internal_transfer")
+
+        assert _get_adjusted(db, t1) == pytest.approx(0.0)
+        assert _get_adjusted(db, t2) == pytest.approx(0.0)
+
+    def test_internal_then_external_link_on_same_transaction(self, db, tm):
+        """Same mix, opposite link order: still zero, no crash."""
+        a1 = db.add_account("Checking")
+        a2 = db.add_account("Savings")
+        t1 = _add_txn(db, datetime.date(2026, 1, 1), "Transfer out", -100.0, a1, adjusted_amount=-100.0)
+        t2 = _add_txn(db, datetime.date(2026, 1, 1), "Transfer in", 100.0, a2, adjusted_amount=100.0)
+
+        tm.link_transactions(t1, t2, "internal_transfer")
+        tm.link_transactions(t1, None, "external_transfer")
+
+        assert _get_adjusted(db, t1) == pytest.approx(0.0)
+        assert _get_adjusted(db, t2) == pytest.approx(0.0)
+
 
 class TestReimbursement:
 

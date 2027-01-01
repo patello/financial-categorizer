@@ -693,10 +693,14 @@ class DatabaseHandler:
 
         # Build per-transaction adjustments
         adjustments: dict[int, float] = {}  # txn_id -> delta to apply
+        zero_ids: set[int] = set()  # txn_ids forced to 0 (external transfers)
 
         for from_id, to_id, link_type, ratio in links:
             if link_type == "external_transfer":
-                adjustments[from_id] = "ZERO"  # marker to set to 0
+                # Keep the zero marker out of the numeric deltas: one transaction
+                # can carry both an external link and another link, and mixing a
+                # sentinel string into the arithmetic crashed the recalc.
+                zero_ids.add(from_id)
             elif link_type == "reimbursement":
                 # Get raw amount and ownership ratio for the reimbursement transaction
                 cur.execute(
@@ -728,17 +732,19 @@ class DatabaseHandler:
                     to_adj = cur.fetchone()[0]
                     adjustments[to_id] = adjustments.get(to_id, 0) - to_adj * ratio
 
-        # Apply adjustments
+        # Apply adjustments. External transfers win over any numeric delta.
         for txn_id, delta in adjustments.items():
-            if delta == "ZERO":
-                cur.execute(
-                    "UPDATE transactions SET adjusted_amount = 0 WHERE id = ?", (txn_id,)
-                )
-            else:
-                cur.execute(
-                    "UPDATE transactions SET adjusted_amount = adjusted_amount + ? WHERE id = ?",
-                    (delta, txn_id),
-                )
+            if txn_id in zero_ids:
+                continue
+            cur.execute(
+                "UPDATE transactions SET adjusted_amount = adjusted_amount + ? WHERE id = ?",
+                (delta, txn_id),
+            )
+
+        for txn_id in zero_ids:
+            cur.execute(
+                "UPDATE transactions SET adjusted_amount = 0 WHERE id = ?", (txn_id,)
+            )
 
         self.commit()
         return total_updated
